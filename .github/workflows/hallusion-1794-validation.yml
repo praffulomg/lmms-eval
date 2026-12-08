@@ -1,0 +1,119 @@
+name: HallusionBench PR 1794 validation
+
+on:
+  push:
+    branches: [validation/hallusion-1794]
+
+permissions:
+  contents: read
+
+jobs:
+  hallusionbench:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 18
+    env:
+      OPENAI_API_KEY: local-smolvlm
+      OPENAI_API_URL: http://127.0.0.1:8091/v1
+      MODEL_VERSION: smolvlm
+      API_TYPE: openai
+      HF_HUB_DISABLE_IMPLICIT_TOKEN: "1"
+      HF_HUB_DISABLE_TELEMETRY: "1"
+      WANDB_MODE: disabled
+      OMP_NUM_THREADS: "2"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: c16a76aa0c23adc42fdfd137055b0c76560cd48b
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0
+        with:
+          python-version: "3.11"
+      - name: Install pinned CPU dependencies
+        run: |
+          python -m pip install uv==0.13.13
+          uv venv --python 3.11
+          awk '!/^(nvidia-|triton==)/' .github/hermetic-cpu-requirements.txt > "$RUNNER_TEMP/lmms-cpu.txt"
+          uv pip sync --torch-backend cpu "$RUNNER_TEMP/lmms-cpu.txt"
+      - name: Run judge and cache tests
+        run: |
+          .venv/bin/python -m pytest -q test/eval/test_hallusion_bench_judge_cache.py test/eval/test_hallusion_bench_judge_model.py
+      - name: Run HallusionBench with SmolVLM
+        run: |
+          set -euo pipefail
+          export HF_HOME="$RUNNER_TEMP/hf-hallusion"
+          export HF_TOKEN_PATH="$HF_HOME/no-token"
+          unset HF_TOKEN HUGGING_FACE_HUB_TOKEN HUGGINGFACEHUB_API_TOKEN
+          cd "$GITHUB_WORKSPACE"
+
+          archive="$RUNNER_TEMP/llama.tar.gz"
+          curl -fsSL --retry 3 'https://github.com/ggml-org/llama.cpp/releases/download/b12977/llama-b12977-bin-ubuntu-x64.tar.gz' -o "$archive"
+          printf '%s  %s\n' '59087e9af2e630a53bc41949c297b69a34d8c2b5aa6b60e1aa1fe11804d0a76b' "$archive" | sha256sum -c -
+          mkdir -p "$RUNNER_TEMP/llama"
+          tar -xzf "$archive" -C "$RUNNER_TEMP/llama"
+          server="$(find "$RUNNER_TEMP/llama" -type f -name llama-server -print -quit)"
+          test -x "$server"
+          export LD_LIBRARY_PATH="$(dirname "$server"):${LD_LIBRARY_PATH:-}"
+          "$server" -hf ggml-org/SmolVLM-256M-Instruct-GGUF:Q8_0 --alias smolvlm --host 127.0.0.1 --port 8091 --ctx-size 4096 --threads 2 --n-gpu-layers 0 > "$RUNNER_TEMP/llama-server.log" 2>&1 &
+          server_pid=$!
+          trap 'kill "$server_pid" 2>/dev/null || true' EXIT
+
+          for attempt in $(seq 1 90); do
+            if curl -fsS --max-time 2 http://127.0.0.1:8091/v1/models > "$RUNNER_TEMP/llama-models.json" 2>/dev/null; then
+              break
+            fi
+            if ! kill -0 "$server_pid" 2>/dev/null; then
+              tail -50 "$RUNNER_TEMP/llama-server.log"
+              exit 1
+            fi
+            sleep 2
+          done
+          .venv/bin/python -c 'import json,sys; assert any(model["id"] == "smolvlm" for model in json.load(open(sys.argv[1]))["data"])' "$RUNNER_TEMP/llama-models.json"
+
+          wrapper="$RUNNER_TEMP/hallusion-tasks"
+          results="$RUNNER_TEMP/hallusion-results"
+          mkdir -p "$wrapper"
+          cat > "$wrapper/hb_e2e.yaml" <<EOF
+          include: $GITHUB_WORKSPACE/lmms_eval/tasks/hallusion_bench/hallusion_bench_image.yaml
+          task: hb_e2e
+          dataset_kwargs:
+            token: false
+          EOF
+
+          .venv/bin/python -m lmms_eval \
+            --model openai \
+            --model_args "model_version=smolvlm,base_url=http://127.0.0.1:8091/v1,timeout=90,num_concurrent=1" \
+            --include_path "$wrapper" \
+            --tasks hb_e2e --batch_size 1 --limit 8 --log_samples --output_path "$results"
+
+          .venv/bin/python - "$results" <<'PY'
+          import json
+          from pathlib import Path
+          import subprocess
+          import sys
+
+          directory = Path(sys.argv[1])
+          metrics_path, = tuple(directory.rglob("*_results.json"))
+          samples_path, = tuple(directory.rglob("*_samples_hb_e2e.jsonl"))
+          metrics = json.loads(metrics_path.read_text())["results"]["hb_e2e"]
+          records = [json.loads(row) for row in samples_path.read_text().splitlines()]
+          cache_rows = [
+              row
+              for path in (directory / "gpt_response").glob("hallusion_output_*.json")
+              for row in json.loads(path.read_text())
+          ]
+
+          def has_prediction(value):
+              if isinstance(value, list):
+                  return any(has_prediction(element) for element in value)
+              return isinstance(value, str) and bool(value.strip())
+
+          assert len(records) == 8, f"expected 8 samples, got {len(records)}"
+          assert all(has_prediction(row.get("filtered_resps")) for row in records)
+          assert len(cache_rows) == 8, f"expected 8 judged samples, got {len(cache_rows)}"
+          assert all(row.get("_hallusion_judge_cache_version") == 1 for row in cache_rows)
+          scores = {name: metrics[f"{name},none"] for name in ("aAcc", "qAcc", "fAcc")}
+          assert all(isinstance(value, (int, float)) for value in scores.values())
+          print("Verified commit", subprocess.check_output(["git", "rev-parse", "HEAD"], text=True).strip())
+          print("Verified 8 real images, 8 nonempty model predictions and 8 recorded judge verdicts.")
+          print("HallusionBench smoke-test scores:", json.dumps(scores, sort_keys=True))
+          PY
